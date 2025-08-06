@@ -48,15 +48,57 @@
             FFmpeg 状态:
             <span :class="ffmpegStatus">{{ getStatusText() }}</span>
           </p>
-          <button
-            v-if="ffmpegStatus === 'not-loaded'"
-            @click="initFFmpeg"
-            :disabled="isLoading"
-            class="btn btn-primary"
-          >
-            {{ isLoading ? "初始化中..." : "初始化 FFmpeg" }}
-          </button>
+          <p v-if="videoFile">文件大小: {{ formatFileSize(videoFile.size) }}</p>
+          <p v-if="videoFile">
+            处理模式:
+            <span :class="useWorker ? 'worker-mode' : 'main-mode'">
+              {{ useWorker ? "Web Worker" : "主线程" }}
+            </span>
+          </p>
         </div>
+
+        <!-- 处理进度 -->
+        <div v-if="isLoading" class="progress-section">
+          <div class="progress-info">
+            <span>处理中...</span>
+            <span>{{ processingProgress }}%</span>
+          </div>
+          <div class="progress-bar">
+            <div
+              class="progress-fill"
+              :style="{ width: processingProgress + '%' }"
+            ></div>
+          </div>
+        </div>
+
+        <!-- 处理日志 -->
+        <div v-if="processingLogs.length > 0" class="logs-section">
+          <h4>处理日志</h4>
+          <div class="logs-container">
+            <div
+              v-for="(log, index) in processingLogs.slice(-10)"
+              :key="index"
+              class="log-entry"
+            >
+              {{ log }}
+            </div>
+          </div>
+        </div>
+
+        <button
+          v-if="ffmpegStatus === 'not-loaded'"
+          @click="initFFmpeg"
+          :disabled="isLoading"
+          class="btn btn-primary"
+        >
+          {{
+            isLoading
+              ? useWorker
+                ? "初始化 Worker 中..."
+                : "初始化 FFmpeg 中..."
+              : "初始化 FFmpeg"
+          }}
+        </button>
 
         <!-- 操作按钮 -->
         <div v-if="ffmpegStatus === 'ready'" class="operations">
@@ -65,14 +107,26 @@
             <button @click="getVideoInfo" class="btn btn-secondary">
               获取视频信息
             </button>
-            <button @click="convertToGif" class="btn btn-secondary">
-              转换为 GIF
+            <button
+              @click="convertToGif"
+              :disabled="!videoFile || ffmpegStatus !== 'ready' || isLoading"
+              class="btn btn-success"
+            >
+              {{ isLoading ? "处理中..." : "转换为GIF" }}
             </button>
-            <button @click="extractAudio" class="btn btn-secondary">
-              提取音频
+            <button
+              @click="extractAudio"
+              :disabled="!videoFile || ffmpegStatus !== 'ready' || isLoading"
+              class="btn btn-warning"
+            >
+              {{ isLoading ? "处理中..." : "提取音频" }}
             </button>
-            <button @click="resizeVideo" class="btn btn-secondary">
-              调整分辨率
+            <button
+              @click="resizeVideo"
+              :disabled="!videoFile || ffmpegStatus !== 'ready' || isLoading"
+              class="btn btn-secondary"
+            >
+              {{ isLoading ? "处理中..." : "调整分辨率" }}
             </button>
           </div>
         </div>
@@ -86,8 +140,17 @@
               placeholder="输入 FFmpeg 命令，例如: -i input -c:v libx264 -crf 23 output.mp4"
               class="command-field"
             />
-            <button @click="executeCustomCommand" class="btn btn-primary">
-              执行命令
+            <button
+              @click="executeCustomCommand"
+              :disabled="
+                !videoFile ||
+                ffmpegStatus !== 'ready' ||
+                !customCommand.trim() ||
+                isLoading
+              "
+              class="btn btn-primary"
+            >
+              {{ isLoading ? "处理中..." : "执行命令" }}
             </button>
           </div>
         </div>
@@ -118,19 +181,61 @@
 import { ref, reactive, onBeforeUnmount } from "vue";
 import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { toBlobURL, fetchFile } from "@ffmpeg/util";
+import { FFmpegWorkerManager } from "../utils/FFmpegWorkerManager.js";
 
 // 响应式数据
 const videoFile = ref(null);
-const videoUrl = ref(null);
+const videoUrl = ref("");
 const ffmpeg = ref(null);
-const ffmpegStatus = ref("not-loaded"); // not-loaded, loading, ready, error
+const ffmpegStatus = ref("not-loaded");
 const isLoading = ref(false);
-const customCommand = ref("");
 const result = ref(null);
+const videoPlayer = ref(null);
+
+// Worker 相关状态
+const workerManager = ref(null);
+const useWorker = ref(false);
+const processingProgress = ref(0);
+const processingLogs = ref([]);
+
+// 自定义命令输入
+const customCommand = ref("");
+
+// 文件大小阈值 (10MB)
+const WORKER_THRESHOLD = 10 * 1024 * 1024;
+
+// 检查是否应该使用 Worker
+const shouldUseWorkerForFile = (file) => {
+  return (
+    file && file.size > WORKER_THRESHOLD && FFmpegWorkerManager.isSupported()
+  );
+};
+
+// 初始化 Worker 管理器
+const initWorkerManager = async () => {
+  if (!workerManager.value) {
+    workerManager.value = new FFmpegWorkerManager();
+
+    // 设置进度回调
+    workerManager.value.setProgressCallback(({ progress, time }) => {
+      processingProgress.value = Math.round(progress * 100);
+      console.log(`处理进度: ${processingProgress.value}%, 时间: ${time}`);
+    });
+
+    // 设置日志回调
+    workerManager.value.setLogCallback((message) => {
+      processingLogs.value.push(`[Worker] ${message}`);
+      if (processingLogs.value.length > 100) {
+        processingLogs.value = processingLogs.value.slice(-50);
+      }
+    });
+  }
+
+  await workerManager.value.init();
+};
 
 // DOM 引用
 const fileInput = ref(null);
-const videoPlayer = ref(null);
 
 // 触发文件选择
 const triggerFileInput = () => {
@@ -138,23 +243,46 @@ const triggerFileInput = () => {
 };
 
 // 处理文件选择
-const handleFileSelect = (event) => {
+const handleFileSelect = async (event) => {
   const file = event.target.files[0];
-  if (file && file.type.startsWith("video/")) {
+  if (file) {
     videoFile.value = file;
     videoUrl.value = URL.createObjectURL(file);
+
+    // 检查是否应该使用 Worker
+    useWorker.value = shouldUseWorkerForFile(file);
+
+    console.log(`文件大小: ${formatFileSize(file.size)}`);
+    console.log(`建议使用 ${useWorker.value ? "Worker" : "主线程"} 处理`);
+
+    // 重置状态
+    ffmpegStatus.value = "not-loaded";
     result.value = null;
+    processingProgress.value = 0;
+    processingLogs.value = [];
   }
 };
 
 // 处理拖拽上传
-const handleDrop = (event) => {
+const handleDrop = async (event) => {
   event.preventDefault();
   const files = event.dataTransfer.files;
-  if (files.length > 0 && files[0].type.startsWith("video/")) {
-    videoFile.value = files[0];
-    videoUrl.value = URL.createObjectURL(files[0]);
+  if (files.length > 0) {
+    const file = files[0];
+    videoFile.value = file;
+    videoUrl.value = URL.createObjectURL(file);
+
+    // 检查是否应该使用 Worker
+    useWorker.value = shouldUseWorkerForFile(file);
+
+    console.log(`文件大小: ${formatFileSize(file.size)}`);
+    console.log(`建议使用 ${useWorker.value ? "Worker" : "主线程"} 处理`);
+
+    // 重置状态
+    ffmpegStatus.value = "not-loaded";
     result.value = null;
+    processingProgress.value = 0;
+    processingLogs.value = [];
   }
 };
 
@@ -178,116 +306,31 @@ const getStatusText = () => {
   return statusMap[ffmpegStatus.value] || "未知状态";
 };
 
-// 初始化 FFmpeg
+// 智能初始化 FFmpeg（主线程或 Worker）
 const initFFmpeg = async () => {
   isLoading.value = true;
   ffmpegStatus.value = "loading";
+  processingProgress.value = 0;
+  processingLogs.value = [];
 
   try {
     console.log("=== FFmpeg 初始化开始 ===");
-    console.log("FFmpeg 版本:", FFmpeg.version || "未知");
-    console.log("浏览器环境:", {
-      userAgent: navigator.userAgent,
-      crossOriginIsolated: window.crossOriginIsolated,
-      isSecureContext: window.isSecureContext,
-      protocol: location.protocol,
-      hostname: location.hostname,
-      port: location.port
-    });
+    console.log(`使用模式: ${useWorker.value ? "Web Worker" : "主线程"}`);
 
-    // 创建新的 FFmpeg 实例
-    ffmpeg.value = new FFmpeg();
-    console.log("FFmpeg 实例创建成功");
-
-    // 尝试添加日志监听器（如果支持）
-    try {
-      if (typeof ffmpeg.value.on === 'function') {
-        ffmpeg.value.on('log', ({ message }) => {
-          console.log('[FFmpeg Log]:', message);
-        });
-        console.log("日志监听器添加成功");
-      }
-    } catch (logError) {
-      console.log("日志监听器添加失败，继续初始化...", logError.message);
+    if (useWorker.value) {
+      // 使用 Worker 模式
+      console.log("初始化 Worker 模式...");
+      await initWorkerManager();
+      console.log("✅ FFmpeg Worker 初始化成功");
+    } else {
+      // 使用主线程模式
+      console.log("初始化主线程模式...");
+      await initMainThreadFFmpeg();
+      console.log("✅ FFmpeg 主线程初始化成功");
     }
 
-    // 尝试最简单的初始化方法
-    console.log("尝试最简单的初始化方法...");
-    try {
-      await ffmpeg.value.load();
-      console.log("✅ FFmpeg 初始化成功（默认方法）");
-      ffmpegStatus.value = "ready";
-      isLoading.value = false;
-      return;
-    } catch (error) {
-      console.log("❌ 默认方法失败:", error);
-      console.log("错误详情:", {
-        name: error.name,
-        message: error.message,
-        stack: error.stack
-      });
-    }
-
-    // 尝试使用 toBlobURL 方法
-    console.log("尝试使用 toBlobURL 方法...");
-    try {
-      const baseURL = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";
-      const coreURL = await toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript');
-      const wasmURL = await toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm');
-      
-      console.log("Blob URLs 创建成功:", { coreURL: coreURL.substring(0, 50) + '...', wasmURL: wasmURL.substring(0, 50) + '...' });
-      
-      await ffmpeg.value.load({ coreURL, wasmURL });
-      console.log("✅ FFmpeg 初始化成功（toBlobURL 方法）");
-      ffmpegStatus.value = "ready";
-      isLoading.value = false;
-      return;
-    } catch (error) {
-      console.log("❌ toBlobURL 方法失败:", error);
-      console.log("错误详情:", {
-        name: error.name,
-        message: error.message,
-        stack: error.stack
-      });
-    }
-
-    // 尝试使用本地文件
-    console.log("尝试使用本地文件...");
-    try {
-      const baseURL = window.location.origin;
-      const coreURL = `${baseURL}/ffmpeg/ffmpeg-core.js`;
-      const wasmURL = `${baseURL}/ffmpeg/ffmpeg-core.wasm`;
-      
-      console.log("本地文件 URLs:", { coreURL, wasmURL });
-      
-      // 先测试文件是否可访问
-      const coreResponse = await fetch(coreURL);
-      const wasmResponse = await fetch(wasmURL);
-      console.log("文件访问测试:", {
-        core: { status: coreResponse.status, ok: coreResponse.ok },
-        wasm: { status: wasmResponse.status, ok: wasmResponse.ok }
-      });
-      
-      if (coreResponse.ok && wasmResponse.ok) {
-        await ffmpeg.value.load({ coreURL, wasmURL });
-        console.log("✅ FFmpeg 初始化成功（本地文件）");
-        ffmpegStatus.value = "ready";
-        isLoading.value = false;
-        return;
-      } else {
-        throw new Error(`本地文件不可访问: Core(${coreResponse.status}), WASM(${wasmResponse.status})`);
-      }
-    } catch (error) {
-      console.log("❌ 本地文件方法失败:", error);
-      console.log("错误详情:", {
-        name: error.name,
-        message: error.message,
-        stack: error.stack
-      });
-    }
-
-    throw new Error("所有初始化方法都失败了");
-
+    ffmpegStatus.value = "ready";
+    isLoading.value = false;
   } catch (error) {
     console.error("=== FFmpeg 初始化失败 ===", error);
     ffmpegStatus.value = "error";
@@ -299,6 +342,98 @@ const initFFmpeg = async () => {
       error: error.message || "未知错误",
       details: error.stack || "无堆栈信息",
     };
+  }
+};
+
+// 主线程 FFmpeg 初始化（原有逻辑）
+const initMainThreadFFmpeg = async () => {
+  console.log("FFmpeg 版本:", FFmpeg.version || "未知");
+  console.log("浏览器环境:", {
+    userAgent: navigator.userAgent,
+    crossOriginIsolated: window.crossOriginIsolated,
+    isSecureContext: window.isSecureContext,
+    protocol: location.protocol,
+    hostname: location.hostname,
+    port: location.port,
+  });
+
+  // 创建新的 FFmpeg 实例
+  ffmpeg.value = new FFmpeg();
+  console.log("FFmpeg 实例创建成功");
+
+  // 添加日志监听器（安全方式）
+  try {
+    if (typeof ffmpeg.value.on === "function") {
+      ffmpeg.value.on("log", ({ message }) => {
+        console.log("[FFmpeg Log]:", message);
+        processingLogs.value.push(`[Main] ${message}`);
+        if (processingLogs.value.length > 100) {
+          processingLogs.value = processingLogs.value.slice(-50);
+        }
+      });
+      console.log("日志监听器添加成功");
+    }
+  } catch (logError) {
+    console.log("日志监听器添加失败，继续初始化...", logError.message);
+  }
+
+  // 尝试多种初始化方法
+  const initMethods = [
+    // 方法1: 默认方法
+    async () => {
+      console.log("尝试默认初始化...");
+      await ffmpeg.value.load();
+      console.log("✅ FFmpeg 初始化成功（默认方法）");
+    },
+
+    // 方法2: toBlobURL + CDN
+    async () => {
+      const baseURL = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd";
+      const coreURL = await toBlobURL(
+        `${baseURL}/ffmpeg-core.js`,
+        "text/javascript"
+      );
+      const wasmURL = await toBlobURL(
+        `${baseURL}/ffmpeg-core.wasm`,
+        "application/wasm"
+      );
+
+      console.log("尝试 toBlobURL + CDN 初始化...");
+      await ffmpeg.value.load({ coreURL, wasmURL });
+      console.log("✅ FFmpeg 初始化成功（toBlobURL + CDN）");
+    },
+
+    // 方法3: 本地文件
+    async () => {
+      const baseURL = window.location.origin;
+      const coreURL = `${baseURL}/ffmpeg/ffmpeg-core.js`;
+      const wasmURL = `${baseURL}/ffmpeg/ffmpeg-core.wasm`;
+
+      console.log("尝试本地文件初始化...");
+      const coreResponse = await fetch(coreURL);
+      const wasmResponse = await fetch(wasmURL);
+
+      if (coreResponse.ok && wasmResponse.ok) {
+        await ffmpeg.value.load({ coreURL, wasmURL });
+        console.log("✅ FFmpeg 初始化成功（本地文件）");
+      } else {
+        throw new Error(
+          `本地文件不可访问: Core(${coreResponse.status}), WASM(${wasmResponse.status})`
+        );
+      }
+    },
+  ];
+
+  for (const [index, method] of initMethods.entries()) {
+    try {
+      await method();
+      return;
+    } catch (error) {
+      console.log(`❌ 初始化方法 ${index + 1} 失败:`, error.message);
+      if (index === initMethods.length - 1) {
+        throw new Error(`所有初始化方法都失败了。最后错误: ${error.message}`);
+      }
+    }
   }
 };
 
@@ -326,215 +461,200 @@ const handleExecuteResult = (data) => {
   }
 };
 
-// 获取视频信息
-const getVideoInfo = async () => {
-  if (!videoFile.value || !ffmpeg.value) {
-    console.log("FFmpeg 未初始化或视频文件不存在");
+// 统一的 FFmpeg 命令执行接口
+const executeFFmpegCommand = async (
+  command,
+  operation,
+  outputFileName = null
+) => {
+  if (!videoFile.value) {
     result.value = {
-      operation: "获取视频信息",
+      operation,
       success: false,
-      error: "FFmpeg 未初始化或视频文件不存在",
+      error: "视频文件不存在",
     };
     return;
   }
 
-  console.log("获取视频信息...");
-  console.log("视频文件:", videoFile.value);
-  console.log("FFmpeg 实例:", ffmpeg.value);
+  // 检查 FFmpeg 是否已初始化
+  if (ffmpegStatus.value !== "ready") {
+    await initFFmpeg();
+    if (ffmpegStatus.value !== "ready") {
+      result.value = {
+        operation,
+        success: false,
+        error: "FFmpeg 初始化失败",
+      };
+      return;
+    }
+  }
+
+  isLoading.value = true;
+  processingProgress.value = 0;
 
   try {
-    console.log("开始读取文件数据...");
-    const arrayBuffer = await videoFile.value.arrayBuffer();
-    console.log("文件数据读取成功，大小:", arrayBuffer.byteLength);
+    let outputData;
 
-    console.log("开始写入文件...");
-    await ffmpeg.value.writeFile("input", new Uint8Array(arrayBuffer));
-    console.log("文件写入成功");
+    if (useWorker.value && workerManager.value) {
+      // 使用 Worker 模式
+      console.log(`[Worker] 执行操作: ${operation}`);
+      console.log(`[Worker] 命令:`, command);
+      console.log(`[Worker] 输入文件:`, {
+        name: videoFile.value.name,
+        size: videoFile.value.size,
+        type: videoFile.value.type,
+      });
+      console.log(`[Worker] 输出文件名:`, outputFileName);
 
-    console.log("开始执行 FFmpeg 命令...");
-    await ffmpeg.value.exec(["-i", "input", "-f", "null", "-"]);
-    console.log("FFmpeg 命令执行成功");
+      outputData = await workerManager.value.execute(command, videoFile.value, {
+        outputFileName,
+        inputFileName: "input",
+      });
 
-    result.value = {
-      operation: "获取视频信息",
-      success: true,
-    };
+      console.log(
+        `[Worker] 执行完成，输出数据大小:`,
+        outputData ? outputData.length : "null"
+      );
+    } else {
+      // 使用主线程模式
+      console.log(`[Main] 执行操作: ${operation}`);
+      const arrayBuffer = await videoFile.value.arrayBuffer();
+      await ffmpeg.value.writeFile("input", new Uint8Array(arrayBuffer));
+      await ffmpeg.value.exec(command);
+
+      if (outputFileName) {
+        outputData = await ffmpeg.value.readFile(outputFileName);
+      }
+    }
+
+    if (outputData && outputFileName) {
+      // 创建下载链接
+      const mimeType = getMimeType(outputFileName);
+      const blob = new Blob([outputData], { type: mimeType });
+      const downloadUrl = URL.createObjectURL(blob);
+
+      result.value = {
+        operation,
+        success: true,
+        downloadUrl,
+        fileName: outputFileName,
+      };
+    } else {
+      result.value = {
+        operation,
+        success: true,
+      };
+    }
   } catch (error) {
-    console.error("获取视频信息失败:", error);
+    console.error(`${operation}失败:`, error);
+    console.error(`错误详情:`, {
+      message: error.message,
+      stack: error.stack,
+      name: error.name,
+      cause: error.cause,
+    });
+
     result.value = {
-      operation: "获取视频信息",
+      operation,
       success: false,
-      error: error.message,
+      error: error.message || "未知错误",
+      details: error.stack || "无堆栈信息",
+      errorType: error.name || "未知类型",
     };
+  } finally {
+    isLoading.value = false;
   }
+};
+
+// 获取文件的 MIME 类型
+const getMimeType = (fileName) => {
+  const ext = fileName.split(".").pop().toLowerCase();
+  const mimeTypes = {
+    mp4: "video/mp4",
+    avi: "video/avi",
+    mov: "video/quicktime",
+    gif: "image/gif",
+    mp3: "audio/mp3",
+    wav: "audio/wav",
+    webm: "video/webm",
+  };
+  return mimeTypes[ext] || "application/octet-stream";
+};
+
+// 获取视频信息
+const getVideoInfo = async () => {
+  await executeFFmpegCommand(
+    ["-i", "input", "-f", "null", "-"],
+    "获取视频信息"
+  );
 };
 
 // 转换为GIF
 const convertToGif = async () => {
-  if (!videoFile.value || !ffmpeg.value) {
-    result.value = {
-      operation: "转换为GIF",
-      success: false,
-      error: "FFmpeg 未初始化或视频文件不存在",
-    };
-    return;
-  }
-
-  try {
-    const arrayBuffer = await videoFile.value.arrayBuffer();
-    await ffmpeg.value.writeFile("input", new Uint8Array(arrayBuffer));
-    await ffmpeg.value.exec([
-      "-i",
-      "input",
-      "-vf",
-      "fps=10,scale=320:-1",
-      "output.gif",
-    ]);
-
-    const outputData = await ffmpeg.value.readFile("output.gif");
-    const blob = new Blob([outputData], { type: "image/gif" });
-    const url = URL.createObjectURL(blob);
-
-    result.value = {
-      operation: "转换为GIF",
-      success: true,
-      downloadUrl: url,
-      fileName: "output.gif",
-    };
-  } catch (error) {
-    result.value = {
-      operation: "转换为GIF",
-      success: false,
-      error: error.message,
-    };
-  }
+  await executeFFmpegCommand(
+    ["-i", "input", "-vf", "fps=10,scale=320:-1", "output.gif"],
+    "转换为GIF",
+    "output.gif"
+  );
 };
 
 // 提取音频
 const extractAudio = async () => {
-  if (!videoFile.value || !ffmpeg.value) {
-    result.value = {
-      operation: "提取音频",
-      success: false,
-      error: "FFmpeg 未初始化或视频文件不存在",
-    };
-    return;
-  }
-
-  try {
-    const arrayBuffer = await videoFile.value.arrayBuffer();
-    await ffmpeg.value.writeFile("input", new Uint8Array(arrayBuffer));
-    await ffmpeg.value.exec([
-      "-i",
-      "input",
-      "-vn",
-      "-acodec",
-      "mp3",
-      "output.mp3",
-    ]);
-
-    const outputData = await ffmpeg.value.readFile("output.mp3");
-    const blob = new Blob([outputData], { type: "audio/mp3" });
-    const url = URL.createObjectURL(blob);
-
-    result.value = {
-      operation: "提取音频",
-      success: true,
-      downloadUrl: url,
-      fileName: "output.mp3",
-    };
-  } catch (error) {
-    result.value = {
-      operation: "提取音频",
-      success: false,
-      error: error.message,
-    };
-  }
+  await executeFFmpegCommand(
+    ["-i", "input", "-vn", "-acodec", "mp3", "output.mp3"],
+    "提取音频",
+    "output.mp3"
+  );
 };
 
 // 调整分辨率
 const resizeVideo = async () => {
-  if (!videoFile.value || !ffmpeg.value) {
-    result.value = {
-      operation: "调整分辨率",
-      success: false,
-      error: "FFmpeg 未初始化或视频文件不存在",
-    };
-    return;
-  }
-
-  try {
-    const arrayBuffer = await videoFile.value.arrayBuffer();
-    await ffmpeg.value.writeFile("input", new Uint8Array(arrayBuffer));
-    await ffmpeg.value.exec([
-      "-i",
-      "input",
-      "-vf",
-      "scale=640:480",
-      "-c:v",
-      "libx264",
-      "output.mp4",
-    ]);
-
-    const outputData = await ffmpeg.value.readFile("output.mp4");
-    const blob = new Blob([outputData], { type: "video/mp4" });
-    const url = URL.createObjectURL(blob);
-
-    result.value = {
-      operation: "调整分辨率",
-      success: true,
-      downloadUrl: url,
-      fileName: "output.mp4",
-    };
-  } catch (error) {
-    result.value = {
-      operation: "调整分辨率",
-      success: false,
-      error: error.message,
-    };
-  }
+  await executeFFmpegCommand(
+    ["-i", "input", "-vf", "scale=640:480", "-c:v", "libx264", "output.mp4"],
+    "调整分辨率",
+    "output.mp4"
+  );
 };
 
 // 执行自定义命令
 const executeCustomCommand = async () => {
-  if (!videoFile.value || !ffmpeg.value || !customCommand.value.trim()) {
+  if (!customCommand.value.trim()) {
     result.value = {
       operation: "自定义命令",
       success: false,
-      error: "FFmpeg 未初始化、视频文件不存在或命令为空",
+      error: "命令不能为空",
     };
     return;
   }
 
-  try {
-    const command = customCommand.value.trim().split(" ");
-    const arrayBuffer = await videoFile.value.arrayBuffer();
-    await ffmpeg.value.writeFile("input", new Uint8Array(arrayBuffer));
-    await ffmpeg.value.exec(command);
+  const command = customCommand.value.trim().split(" ");
+  // 假设输出文件名为 "output"，用户可以在命令中指定
+  const outputFileName = command.includes("output.mp4")
+    ? "output.mp4"
+    : command.includes("output.gif")
+    ? "output.gif"
+    : command.includes("output.mp3")
+    ? "output.mp3"
+    : "output";
 
-    const outputData = await ffmpeg.value.readFile("output");
-    const blob = new Blob([outputData]);
-    const url = URL.createObjectURL(blob);
-
-    result.value = {
-      operation: "自定义命令",
-      success: true,
-      downloadUrl: url,
-      fileName: "output",
-    };
-  } catch (error) {
-    result.value = {
-      operation: "自定义命令",
-      success: false,
-      error: error.message,
-    };
-  }
+  await executeFFmpegCommand(command, "自定义命令", outputFileName);
 };
 
 // 组件销毁时清理资源
 onBeforeUnmount(() => {
   if (videoUrl.value) {
     URL.revokeObjectURL(videoUrl.value);
+  }
+
+  // 清理 Worker 资源
+  if (workerManager.value) {
+    workerManager.value.destroy();
+    workerManager.value = null;
+  }
+
+  // 清理结果下载链接
+  if (result.value && result.value.downloadUrl) {
+    URL.revokeObjectURL(result.value.downloadUrl);
   }
 });
 </script>
@@ -647,6 +767,82 @@ onBeforeUnmount(() => {
   color: #dc3545;
 }
 
+.worker-mode {
+  color: #007bff;
+  font-weight: bold;
+}
+
+.main-mode {
+  color: #6c757d;
+  font-weight: bold;
+}
+
+/* 进度条样式 */
+.progress-section {
+  margin-bottom: 20px;
+  padding: 15px;
+  background-color: white;
+  border-radius: 6px;
+}
+
+.progress-info {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  font-size: 14px;
+  color: #666;
+}
+
+.progress-bar {
+  width: 100%;
+  height: 8px;
+  background-color: #e9ecef;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #007bff, #0056b3);
+  border-radius: 4px;
+  transition: width 0.3s ease;
+}
+
+/* 日志样式 */
+.logs-section {
+  margin-bottom: 20px;
+  padding: 15px;
+  background-color: white;
+  border-radius: 6px;
+}
+
+.logs-section h4 {
+  color: #333;
+  margin-bottom: 10px;
+  font-size: 16px;
+}
+
+.logs-container {
+  max-height: 200px;
+  overflow-y: auto;
+  background-color: #f8f9fa;
+  border: 1px solid #dee2e6;
+  border-radius: 4px;
+  padding: 10px;
+}
+
+.log-entry {
+  font-family: "Courier New", monospace;
+  font-size: 12px;
+  color: #495057;
+  margin-bottom: 4px;
+  line-height: 1.4;
+}
+
+.log-entry:last-child {
+  margin-bottom: 0;
+}
+
 .operations {
   margin-bottom: 20px;
 }
@@ -697,9 +893,55 @@ onBeforeUnmount(() => {
   margin-bottom: 15px;
 }
 
+/* 响应式设计 */
+@media (max-width: 768px) {
+  .operation-buttons {
+    grid-template-columns: 1fr;
+  }
+
+  .command-input {
+    flex-direction: column;
+  }
+
+  .command-field {
+    margin-bottom: 10px;
+  }
+
+  .logs-container {
+    max-height: 150px;
+  }
+}
+
 .result-content p {
   margin: 5px 0;
   color: #666;
+}
+
+.btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.btn.btn-success {
+  background-color: #28a745;
+  border-color: #28a745;
+  color: white;
+}
+
+.btn.btn-success:hover:not(:disabled) {
+  background-color: #218838;
+  border-color: #1e7e34;
+}
+
+.btn.btn-warning {
+  background-color: #ffc107;
+  border-color: #ffc107;
+  color: #212529;
+}
+
+.btn.btn-warning:hover:not(:disabled) {
+  background-color: #e0a800;
+  border-color: #d39e00;
 }
 
 .download-section {
